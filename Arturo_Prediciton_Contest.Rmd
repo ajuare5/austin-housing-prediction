@@ -1,0 +1,595 @@
+---
+title: "Prediction Contest"
+output:
+  pdf_document: default
+  html_document:
+    df_print: paged
+---
+### Load in datset
+
+```{r,echo=TRUE, results='hide', message=FALSE, warning=FALSE}
+# load in data set
+library(readr)
+austinhouses <- read_csv("austinhouses.csv")
+austinhouses_holdout <- read_csv('austinhouses_holdout.csv')
+```
+
+```{r}
+library(tidycensus)
+library(dplyr)
+
+census_api_key("42f7c4f813a4e9e487df09ecb72dfaa257351fd8", install = FALSE)
+
+
+zip_vars <- c(median_income = "B19013_001", pct_bachelors = "DP02_0067PE")
+
+zip_data <- get_acs(
+  geography = "zcta",
+  variables = zip_vars,
+  year = 2021,
+  survey = "acs5",
+  output = "wide"
+)
+
+# Rename and keep only the estimate columns
+zip_data <- zip_data %>%
+  rename(zipcode = GEOID) %>%
+  select(zipcode,
+         median_income = median_incomeE,
+         pct_bachelors)  # No E here
+
+# Convert ZIP code columns to character for joining
+austinhouses$zipcode <- as.character(austinhouses$zipcode)
+austinhouses_holdout$zipcode <- as.character(austinhouses_holdout$zipcode)
+
+zip_data$zipcode <- as.character(zip_data$zipcode)
+
+# Merge in the zip-level features
+austinhouses <- left_join(austinhouses, zip_data, by = "zipcode")
+austinhouses_holdout <- left_join(austinhouses_holdout, zip_data, by = "zipcode")
+
+```
+
+
+# Question 1
+```{r}
+### Parse keywords from description (home features + luxury areas)
+
+# Function to create binary indicator for presence of keyword
+parse_keyword <- function(df, keyword, new_col) {
+  df[[new_col]] <- grepl(keyword, df$description, ignore.case = TRUE)
+  return(df)
+}
+
+# Home feature keywords
+feature_keywords <- list(
+  pool = "has_pool",
+  renovated = "has_renovated",
+  remodeled = "has_remodeled",
+  updated = "has_updated",
+  view = "has_view",
+  luxury = "has_luxury",
+  gourmet = "has_gourmet_kitchen",
+  spa = "has_spa_description",
+  fireplace = "has_fireplace",
+  hardwood = "has_hardwood_floors",
+  modern = "has_modern_features"
+)
+
+# Expensive neighborhood/location keywords
+luxury_keywords <- list(
+  "lake travis" = "mentions_lake_travis",
+  "west lake" = "mentions_west_lake",
+  "barton creek" = "mentions_barton_creek",
+  "tarrytown" = "mentions_tarrytown",
+  "clarksville" = "mentions_clarksville",
+  "pemberton" = "mentions_pemberton"
+)
+
+# Apply all keyword parsers
+for (kw in names(feature_keywords)) {
+  austinhouses <- parse_keyword(austinhouses, kw, feature_keywords[[kw]])
+  austinhouses_holdout <- parse_keyword(austinhouses_holdout, kw, feature_keywords[[kw]])
+}
+
+for (kw in names(luxury_keywords)) {
+  austinhouses <- parse_keyword(austinhouses, kw, luxury_keywords[[kw]])
+  austinhouses_holdout <- parse_keyword(austinhouses_holdout, kw, luxury_keywords[[kw]])
+}
+
+```
+
+
+**Include all variables except `streetAddress` and `description`**
+
+```{r, echo=TRUE, results='hide', cache=TRUE}
+# Drop unstructured text fields not used in modeling
+drop_cols <- c("streetAddress", "description")
+austinhouses <- austinhouses[ , !(names(austinhouses) %in% drop_cols)]
+austinhouses_holdout <- austinhouses_holdout[ , !(names(austinhouses_holdout) %in% drop_cols)]
+
+```
+
+## part a
+**Verify each variable is appropriate to include as predictor**
+
+
+## part b
+**Data Mangling**
+
+```{r, echo=TRUE, results='hide', message=FALSE, warning=FALSE}
+
+### Step 1: Convert TRUE/FALSE columns to 1/0
+bool_vars <- c("hasAssociation", "hasGarage", "hasSpa", "hasView")
+
+convert_bool <- function(df, vars) {
+  for (var in vars) {
+    df[[var]] <- as.numeric(df[[var]] == TRUE)
+  }
+  return(df)
+}
+
+austinhouses <- convert_bool(austinhouses, bool_vars)
+austinhouses_holdout <- convert_bool(austinhouses_holdout, bool_vars)
+
+
+### Step 2: Convert categorical variables to factor
+austinhouses$zipcode <- as.factor(austinhouses$zipcode)
+austinhouses$homeType <- as.factor(austinhouses$homeType)
+austinhouses_holdout$zipcode <- as.factor(austinhouses_holdout$zipcode)
+austinhouses_holdout$homeType <- as.factor(austinhouses_holdout$homeType)
+
+
+### Step 3: Feature engineering (selected engineered features)
+
+# House age
+austinhouses$house_age <- austinhouses$latest_saleyear - austinhouses$yearBuilt
+austinhouses_holdout$house_age <- austinhouses_holdout$latest_saleyear - austinhouses_holdout$yearBuilt
+
+# Age category
+age_bins <- c(-Inf, 2, 5, 10, 20, 40, Inf)
+age_labels <- c("Brand_New", "Nearly_New", "Modern", "Established", "Older", "Vintage")
+austinhouses$age_category <- cut(austinhouses$house_age, breaks = age_bins, labels = age_labels)
+austinhouses_holdout$age_category <- cut(austinhouses_holdout$house_age, breaks = age_bins, labels = age_labels)
+
+# Sale season from month
+season_bins <- c(0, 3, 6, 9, 12)
+season_labels <- c("Winter", "Spring", "Summer", "Fall")
+austinhouses$sale_season <- cut(austinhouses$latest_salemonth, breaks = season_bins, labels = season_labels)
+austinhouses_holdout$sale_season <- cut(austinhouses_holdout$latest_salemonth, breaks = season_bins, labels = season_labels)
+
+# Bath-to-bed ratio
+austinhouses$bath_to_bed_ratio <- austinhouses$numOfBathrooms / (austinhouses$numOfBedrooms + 0.1)
+austinhouses_holdout$bath_to_bed_ratio <- austinhouses_holdout$numOfBathrooms / (austinhouses_holdout$numOfBedrooms + 0.1)
+
+# Land-to-building ratio
+austinhouses$land_to_building_ratio <- austinhouses$lotSizeSqFt / (austinhouses$livingAreaSqFt + 1)
+austinhouses_holdout$land_to_building_ratio <- austinhouses_holdout$lotSizeSqFt / (austinhouses_holdout$livingAreaSqFt + 1)
+
+# Room-level features
+austinhouses$avg_room_size <- austinhouses$livingAreaSqFt / (austinhouses$numOfBedrooms + austinhouses$numOfBathrooms + 1)
+austinhouses_holdout$avg_room_size <- austinhouses_holdout$livingAreaSqFt / (austinhouses_holdout$numOfBedrooms + austinhouses_holdout$numOfBathrooms + 1)
+
+austinhouses$sqft_per_bedroom <- austinhouses$livingAreaSqFt / (austinhouses$numOfBedrooms + 0.1)
+austinhouses_holdout$sqft_per_bedroom <- austinhouses_holdout$livingAreaSqFt / (austinhouses_holdout$numOfBedrooms + 0.1)
+
+
+### Step 3.5: Distance to expensive Austin neighborhoods
+library(geosphere)
+
+# Define expensive locations
+expensive_places <- data.frame(
+  place = c("WestLakeHills", "Rollingwood", "LakeTravis", "Tarrytown", 
+            "PembertonHeights", "BartonCreek", "Downtown", 
+            "Clarksville", "Zilker", "CircleC"),
+  lat = c(30.2961, 30.2810, 30.4052, 30.2954, 
+          30.3026, 30.2856, 30.2672, 30.2795, 30.2560, 30.1971),
+  lon = c(-97.8027, -97.7876, -97.9200, -97.7684,
+          -97.7528, -97.8689, -97.7431, -97.7607, -97.7656, -97.8771)
+)
+
+# Function to add distance features
+add_distance_features <- function(df, lat_col, lon_col) {
+  for (i in 1:nrow(expensive_places)) {
+    place_name <- expensive_places$place[i]
+    ref_coords <- cbind(expensive_places$lon[i], expensive_places$lat[i])
+    df[[paste0("dist_to_", place_name)]] <- distHaversine(
+      cbind(df[[lon_col]], df[[lat_col]]), ref_coords
+    ) / 1000  # km
+  }
+  return(df)
+}
+
+# Apply to both datasets
+austinhouses <- add_distance_features(austinhouses, "latitude", "longitude")
+austinhouses_holdout <- add_distance_features(austinhouses_holdout, "latitude", "longitude")
+
+
+### Step 4: Log-transform skewed predictors
+austinhouses$log_livingAreaSqFt <- log(austinhouses$livingAreaSqFt + 1)
+austinhouses$log_lotSizeSqFt <- log(austinhouses$lotSizeSqFt + 1)
+austinhouses_holdout$log_livingAreaSqFt <- log(austinhouses_holdout$livingAreaSqFt + 1)
+austinhouses_holdout$log_lotSizeSqFt <- log(austinhouses_holdout$lotSizeSqFt + 1)
+
+
+### Step 5: Log-transform the target variable
+austinhouses$log_price <- log(austinhouses$latestPrice)
+
+
+### Step 6: Remove unused or redundant variables
+drop_vars <- c(
+  # Raw versions of log-transformed predictors
+  "livingAreaSqFt", "lotSizeSqFt",
+  
+  # Target (raw version)
+  "latestPrice",
+  
+  # Redundant engineered features
+  "yearBuilt", "latest_saleyear", "total_rooms", "lot_efficiency", "full_bath_per_bedroom",
+  
+  # Extra raw date column
+  "latest_saledate"
+)
+austinhouses <- austinhouses[ , !(names(austinhouses) %in% drop_vars)]
+austinhouses_holdout <- austinhouses_holdout[ , !(names(austinhouses_holdout) %in% drop_vars)]
+
+```
+
+### Methods from problem 3
+```{r,echo=TRUE, results='hide', message=FALSE, warning=FALSE}
+# Response: latestPrice
+
+# load libraries
+library(glmnet)
+library(tidyverse)
+```
+
+```{r, echo=TRUE, results='hide', cache=TRUE}
+set.seed(23)
+
+# Hold out 20% of the data as a final test set
+n <- nrow(austinhouses)
+test_indices <- sample(n, size = floor(0.2 * n))
+house_test <- austinhouses[test_indices, ]
+house_train <- austinhouses[-test_indices, ]
+
+
+```
+#### Stepwise selection
+```{r, echo=TRUE, results='hide', cache=TRUE}
+# Null model (intercept only)
+null_model <- lm(log_price ~ 1, data = house_train)
+
+# Drop factor variables with <2 levels in training set
+factor_vars <- sapply(house_train, is.factor)
+bad_factors <- names(which(sapply(house_train[, factor_vars], function(x) nlevels(x) < 2)))
+
+# Drop them from both train and test
+house_train <- house_train[ , !(names(house_train) %in% bad_factors)]
+house_test <- house_test[ , !(names(house_test) %in% bad_factors)]
+
+# Full model with all main effects
+full_model <- lm(log_price ~ ., data = house_train)
+
+# Stepwise selection with AIC
+stepwise <- step(full_model, direction = "both", scope = ~.)
+
+
+#######
+# Stepwise with interactions (cpuld not do it)
+# stepwise_int <- step(full_model, direction = "both", scope = ~(.)^2)
+
+# Full interaction model (Too slow)
+# #Only run if feasible
+#stepwise_int2 <- step(lm(log_price ~ (.)^2, data = house_train), direction = "both", scope = ~.)
+```
+#### glmnet prep (LASSO and Ridge)
+```{r, echo=TRUE, results='hide', cache=TRUE}
+# Create model matrices for glmnet (automatically handles factor encoding)
+X_train <- model.matrix(log_price ~ ., data = house_train)[, -1]  # drop intercept
+y_train <- house_train$log_price
+
+X_test <- model.matrix(log_price ~ ., data = house_test)[, -1]
+y_test <- house_test$log_price
+
+```
+#### LASSO with CV
+```{r, echo=TRUE, results='hide', cache=TRUE}
+lasso_cv <- cv.glmnet(X_train, y_train, alpha = 1, nfolds = 10, standardize = TRUE)
+lambda_1se_lasso <- lasso_cv$lambda.1se
+```
+#### Ridge with CV
+```{r, echo=TRUE, results='hide', cache=TRUE}
+ridge_cv <- cv.glmnet(X_train, y_train, alpha = 0, nfolds = 10, standardize = TRUE)
+lambda_1se_ridge <- ridge_cv$lambda.1se
+```
+#### LASSO with Interactiona
+```{r, echo=TRUE, results='hide', cache=TRUE}
+X_train_int <- model.matrix(log_price ~ (.)^2, data = house_train)[, -1]
+X_test_int <- model.matrix(log_price ~ (.)^2, data = house_test)[, -1]
+
+lambda_seq_int <- 10^seq(-5, 0.5, length = 100)
+lasso_int_cv <- cv.glmnet(X_train_int, y_train, alpha = 1, lambda = lambda_seq_int, nfolds = 10)
+lambda_1se_lasso_int <- lasso_int_cv$lambda.1se
+```
+#### Final model predictions
+```{r, echo=TRUE, results='hide', cache=TRUE}
+
+# Predict with selected lambdas
+pred_lasso_1se <- predict(lasso_cv, newx = X_test, s = lambda_1se_lasso)
+pred_ridge_1se <- predict(ridge_cv, newx = X_test, s = lambda_1se_ridge)
+pred_lasso_int_1se <- predict(lasso_int_cv, newx = X_test_int, s = lambda_1se_lasso_int)
+
+```
+### RMSE
+```{r, echo=TRUE, results='hide', cache=TRUE}
+
+# RMSE helper
+rmse <- function(actual, predicted) sqrt(mean((actual - predicted)^2))
+
+# RMSE in actual dollars (back-transform from log)
+rmse_lasso <- rmse(exp(y_test), exp(pred_lasso_1se))
+rmse_ridge <- rmse(exp(y_test), exp(pred_ridge_1se))
+rmse_lasso_int <- rmse(exp(y_test), exp(pred_lasso_int_1se))
+rmse_stepwise <- rmse(exp(y_test), exp(predict(stepwise, newdata = house_test)))
+
+#rmse_stepwise_int <- rmse(y_test, predict(stepwise_int, newdata = house_test))
+# rmse_stepwise_int2 <- rmse(y_test, predict(stepwise_int2, newdata = house_test))
+```
+
+```{r}
+cat("\nTest Set RMSEs:\n")
+cat("LASSO:", rmse_lasso, "\n")
+cat("Ridge:", rmse_ridge, "\n")
+cat("LASSO + Interactions:", rmse_lasso_int, "\n")
+cat("Stepwise:", rmse_stepwise, "\n")
+#cat("Stepwise + Interactions:", rmse_stepwise_int, "\n")
+#cat("Stepwise (Full Interactions):", rmse_stepwise_int2, "\n")
+```
+
+# Question 2
+
+### Load Libraries
+```{r,echo=TRUE, results='hide', message=FALSE, warning=FALSE}
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+library(BART)
+library(rsample)
+library(dplyr)
+```
+
+```{r, echo=TRUE, results='hide', cache=TRUE}
+# Rename for clarity
+train_data <- house_train
+test_data <- house_test
+
+# Create model formula using all predictors (exclude latestPrice and log_price from RHS)
+predictors <- setdiff(names(train_data), c("latestPrice", "log_price"))
+full_formula <- as.formula(paste("log_price ~", paste(predictors, collapse = " + ")))
+
+# Actual test prices for RMSE calculation
+actual_prices <- exp(test_data$log_price)
+
+# -----------------------------
+# 1. Regression Tree (Unpruned)
+# -----------------------------
+tree_model <- rpart(full_formula, data = train_data, control = rpart.control(cp = 0.001))
+log_preds_tree <- predict(tree_model, newdata = test_data)
+pred_prices_tree <- exp(log_preds_tree)
+test_mse_tree <- mean((actual_prices - pred_prices_tree)^2)
+
+# -----------------------------
+# 2. Regression Tree (Pruned)
+# -----------------------------
+big_tree <- rpart(full_formula, data = train_data, control = rpart.control(cp = 0.0001))
+min_cp_index <- which.min(big_tree$cptable[, "xerror"])
+optimal_cp <- big_tree$cptable[min_cp_index, "CP"]
+pruned_tree <- prune(big_tree, cp = optimal_cp)
+
+pruned_log_preds <- predict(pruned_tree, newdata = test_data)
+pruned_pred_prices <- exp(pruned_log_preds)
+pruned_test_mse <- mean((actual_prices - pruned_pred_prices)^2)
+
+# -----------------------------
+# 3. Bagging
+# -----------------------------
+set.seed(23)
+bag_model <- randomForest(
+  formula = full_formula,
+  data = train_data,
+  mtry = length(predictors),  # use all predictors
+  importance = TRUE
+)
+
+log_preds_bag <- predict(bag_model, newdata = test_data)
+pred_prices_bag <- exp(log_preds_bag)
+test_mse_bag <- mean((actual_prices - pred_prices_bag)^2)
+
+# -----------------------------
+# 4. Random Forest
+# -----------------------------
+set.seed(23)
+rf_model <- randomForest(
+  formula = full_formula,
+  data = train_data,
+  importance = TRUE  # mtry = sqrt(p) by default
+)
+
+log_preds_rf <- predict(rf_model, newdata = test_data)
+pred_prices_rf <- exp(log_preds_rf)
+test_mse_rf <- mean((actual_prices - pred_prices_rf)^2)
+
+# -----------------------------
+# 5. BART
+# -----------------------------
+set.seed(23)
+X_bart_train <- train_data[, predictors]
+X_bart_test <- test_data[, predictors]
+y_bart_train <- train_data$log_price
+
+
+#not working:  bart_model <- gbart(x.train = X_bart_train, y.train = y_bart_train, x.test = X_bart_test)
+
+#not working:bart_pred_log <- bart_model$yhat.test.mean
+#not working:bart_pred_price <- exp(bart_pred_log)
+#not working:test_mse_bart <- mean((actual_prices - bart_pred_price)^2)
+
+# -----------------------------
+# Output Test MSEs
+# -----------------------------
+cat("\nTest Set MSEs (in price units):\n")
+cat("1. Unpruned Tree:", round(test_mse_tree, 2), "\n")
+cat("2. Pruned Tree:", round(pruned_test_mse, 2), "\n")
+cat("3. Bagging:", round(test_mse_bag, 2), "\n")
+cat("4. Random Forest:", round(test_mse_rf, 2), "\n")
+# cat("5. BART:", round(test_mse_bart, 2), "\n")  #not working
+
+
+
+
+# RMSE helper function
+rmse <- function(actual, predicted) sqrt(mean((actual - predicted)^2))
+
+# Compute RMSEs for each model
+rmse_tree        <- rmse(actual_prices, pred_prices_tree)
+rmse_pruned_tree <- rmse(actual_prices, pruned_pred_prices)
+rmse_bagging     <- rmse(actual_prices, pred_prices_bag)
+rmse_rf          <- rmse(actual_prices, pred_prices_rf)
+#rmse_bart        <- rmse(actual_prices, bart_pred_price)
+```
+
+```{r, echo=TRUE, results='asis'}
+# Print RMSEs for comparison with Question 1
+cat("\nTest Set RMSEs (in price units):\n")
+cat("1. Unpruned Tree:", round(rmse_tree, 2), "\n")
+cat("2. Pruned Tree:", round(rmse_pruned_tree, 2), "\n")
+cat("3. Bagging:", round(rmse_bagging, 2), "\n")
+cat("4. Random Forest:", round(rmse_rf, 2), "\n")
+#cat("5. BART:", round(rmse_bart, 2), "\n") #not working
+
+
+```
+
+
+```{r}
+set.seed(23)
+bag_model <- randomForest(
+  formula = full_formula,
+  data = train_data,
+  mtry = length(predictors),
+  ntree = 1500,
+  nodesize = 2,
+  maxnodes = 40,
+  importance = TRUE
+)
+
+log_preds_bag <- predict(bag_model, newdata = test_data)
+pred_prices_bag <- exp(log_preds_bag)
+rmse_bagging <- sqrt(mean((actual_prices - pred_prices_bag)^2))
+cat("Bagging RMSE (tuned):", round(rmse_bagging, 2), "\n")
+
+```
+
+```{r}
+
+library(caret)
+
+set.seed(23)
+bag_control <- trainControl(method = "cv", number = 5)
+
+bag_grid <- expand.grid(
+  mtry = length(predictors),  # fixed for bagging
+  ntree = c(500, 1000, 1500),
+  nodesize = c(1, 2, 5),
+  maxnodes = c(20, 30, 40)
+)
+# Simplified grid to tune only mtry
+bag_grid <- expand.grid(mtry = c(length(predictors)))  # Fixed for bagging
+
+# Train the model using caret
+bag_model_cv <- train(
+  full_formula,
+  data = train_data,
+  method = "rf",
+  trControl = bag_control,
+  tuneGrid = bag_grid,
+  ntree = 1500,          # You can still set these outside the grid
+  nodesize = 2,
+  maxnodes = 40,
+  importance = TRUE
+)
+
+# Predictions
+log_preds_bag <- predict(bag_model_cv, newdata = test_data)
+pred_prices_bag <- exp(log_preds_bag)
+rmse_bagging <- sqrt(mean((actual_prices - pred_prices_bag)^2))
+cat("Bagging RMSE (caret tuned):", round(rmse_bagging, 2), "\n")
+
+# Unfortunately `randomForest` doesn't support caret out-of-box with multiple parameters
+# You may need to write a custom loop or use `ranger` for better tuning flexibility
+
+```
+```{r}
+# Load required packages
+library(xgboost)
+library(Matrix)
+
+# Prepare data for XGBoost
+X_train_xgb <- model.matrix(log_price ~ ., data = train_data)[, -1]
+X_test_xgb  <- model.matrix(log_price ~ ., data = test_data)[, -1]
+y_train_xgb <- train_data$log_price
+y_test_xgb  <- test_data$log_price
+y_test_raw <- exp(test_data$log_price)  # for RMSE in price units
+
+# Train XGBoost model
+set.seed(23)
+xgb_model <- xgboost(
+  data = X_train_xgb,
+  label = y_train_xgb,
+  objective = "reg:squarederror",
+  nrounds = 300,
+  max_depth = 6,
+  eta = 0.1,
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  verbose = 0
+)
+
+# Predict and evaluate
+log_preds_xgb <- predict(xgb_model, newdata = X_test_xgb)
+pred_prices_xgb <- exp(log_preds_xgb)
+
+# RMSE function
+rmse <- function(actual, predicted) sqrt(mean((actual - predicted)^2))
+rmse_xgb <- rmse(y_test_raw, pred_prices_xgb)
+
+# Print RMSE
+cat("5. XGBoost Test RMSE (in price):", round(rmse_xgb, 2), "\n")
+
+```
+```{r}
+library(ggplot2)
+
+# Calculate residuals (actual - predicted)
+residuals_bag <- actual_prices - pred_prices_bag
+
+# Create a data frame for plotting
+resid_df <- data.frame(
+  Predicted = pred_prices_bag,
+  Residual = residuals_bag
+)
+
+# Residuals vs. Predicted plot
+ggplot(resid_df, aes(x = Predicted, y = Residual)) +
+  geom_point(alpha = 0.4, color = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "darkred") +
+  labs(
+    title = "Residuals vs. Predicted Prices (Bagging)",
+    x = "Predicted Price",
+    y = "Residual (Actual - Predicted)"
+  ) +
+  theme_minimal()
+
+```
+
