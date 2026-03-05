@@ -2,6 +2,8 @@
 
 Ensemble machine learning models to predict residential housing prices in Austin, TX. Built as part of a prediction contest using a dataset of Austin-area homes with geographic, structural, and listing features.
 
+[View Report](report.pdf)
+
 ## Team
 - Arturo Juarez Jr.
 - Keerti Rawat
@@ -22,7 +24,7 @@ Ensemble machine learning models to predict residential housing prices in Austin
 
 ## Repository Structure
 ```
-├── Arturo_Prediciton_Contest.Rmd       # Individual analysis and modeling (R Markdown)
+├── Arturo_Prediction_Contest.Rmd       # Individual analysis and modeling (R Markdown)
 ├── Group_Prediction_Contest.R          # Group consolidated model
 ├── contest.ipynb                       # Python-based exploration
 └── report.pdf                          # Final report
